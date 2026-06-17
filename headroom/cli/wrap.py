@@ -1321,6 +1321,256 @@ def _restore_codex_provider_config() -> tuple[str, Path]:
     return "noop", config_file
 
 
+_OPENCODE_CONFIG_BACKUP_SUFFIX = ".headroom-backup"
+
+# opencode reads (and merges) config from these filenames in its global config
+# directory, in precedence order. We rewrite whichever one already exists; if
+# none do, we create ``opencode.json``.
+_OPENCODE_CONFIG_FILENAMES: tuple[str, ...] = ("opencode.jsonc", "opencode.json", "config.json")
+
+
+def _opencode_config_dir() -> Path:
+    """Return opencode's global config directory.
+
+    Honours ``$XDG_CONFIG_HOME`` (falling back to ``~/.config``) exactly like
+    opencode itself, so we rewrite the same file opencode reads.
+    """
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
+    return base / "opencode"
+
+
+def _opencode_config_paths() -> tuple[Path, Path]:
+    """Return ``(config_file, backup_file)`` for opencode's global config.
+
+    Picks the first existing of ``opencode.jsonc`` / ``opencode.json`` /
+    ``config.json`` so we edit the file opencode actually loads; if none
+    exist yet, defaults to ``opencode.json``.
+    """
+    config_dir = _opencode_config_dir()
+    config_file = config_dir / "opencode.json"
+    for name in _OPENCODE_CONFIG_FILENAMES:
+        candidate = config_dir / name
+        if candidate.exists():
+            config_file = candidate
+            break
+    backup_file = config_file.with_name(config_file.name + _OPENCODE_CONFIG_BACKUP_SUFFIX)
+    return config_file, backup_file
+
+
+def _strip_jsonc_comments(text: str) -> str:
+    """Best-effort strip of ``//`` and ``/* */`` comments from JSONC.
+
+    opencode accepts JSONC; Python's ``json`` does not. This keeps string
+    literals intact so URLs containing ``//`` survive.
+    """
+    import re
+
+    # Remove block comments first, then line comments, skipping anything
+    # inside double-quoted strings.
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_str = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    cleaned = "".join(out)
+    # Drop trailing commas, which JSONC permits but json rejects.
+    cleaned = re.sub(r",(\s*[}\]])", r"\1", cleaned)
+    return cleaned
+
+
+def _load_opencode_config(config_file: Path) -> dict[str, Any] | None:
+    """Load and parse an opencode config file, tolerating JSONC.
+
+    Returns the parsed mapping, or ``None`` if the file is missing or can't
+    be parsed as an object.
+    """
+    if not config_file.exists():
+        return None
+    try:
+        raw = config_file.read_text()
+    except OSError:
+        return None
+    for candidate in (raw, _strip_jsonc_comments(raw)):
+        try:
+            data = json.loads(candidate)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(data, dict):
+            return data
+        return None
+    return None
+
+
+def _opencode_provider_with_base_url(
+    config: dict[str, Any], provider_id: str | None
+) -> tuple[str, str] | None:
+    """Resolve which opencode provider's ``options.baseURL`` to redirect.
+
+    Returns ``(provider_id, original_base_url)`` or ``None`` if no suitable
+    provider is found. Selection order:
+
+    1. The explicit ``provider_id`` if given (must declare ``options.baseURL``).
+    2. The provider referenced by the top-level ``model`` (``"<provider>/<model>"``).
+    3. The sole provider declaring ``options.baseURL`` when exactly one exists.
+    """
+    providers = config.get("provider")
+    if not isinstance(providers, dict):
+        return None
+
+    def _base_url(pid: str) -> str | None:
+        prov = providers.get(pid)
+        if not isinstance(prov, dict):
+            return None
+        options = prov.get("options")
+        if not isinstance(options, dict):
+            return None
+        base = options.get("baseURL")
+        return base if isinstance(base, str) and base.strip() else None
+
+    if provider_id:
+        base = _base_url(provider_id)
+        return (provider_id, base) if base else None
+
+    model = config.get("model")
+    if isinstance(model, str) and "/" in model:
+        pid = model.split("/", 1)[0]
+        base = _base_url(pid)
+        if base:
+            return (pid, base)
+
+    with_base = [(pid, _base_url(pid)) for pid in providers]
+    with_base = [(pid, base) for pid, base in with_base if base]
+    if len(with_base) == 1:
+        return with_base[0][0], cast(str, with_base[0][1])
+    return None
+
+
+def _inject_opencode_proxy_config(
+    port: int, provider_id: str | None
+) -> tuple[str | None, str | None]:
+    """Redirect an opencode provider's ``baseURL`` to the local proxy.
+
+    Snapshots the global config to ``<file>.headroom-backup`` (once) so
+    ``headroom unwrap opencode`` can restore it byte-for-byte, then rewrites
+    the selected provider's ``options.baseURL`` to ``http://127.0.0.1:{port}/v1``.
+
+    Returns ``(resolved_provider_id, original_base_url)``. The original base
+    URL is what the proxy should use as its upstream so traffic still reaches
+    the user's real backend (e.g. Azure GCC High). Either element is ``None``
+    when no suitable provider/config is found.
+    """
+    config_file, backup_file = _opencode_config_paths()
+    config = _load_opencode_config(config_file)
+    if config is None:
+        click.echo(
+            "  opencode config: no parseable global config found "
+            f"({config_file}); relying on OPENAI_BASE_URL env var only."
+        )
+        return None, None
+
+    resolved = _opencode_provider_with_base_url(config, provider_id)
+    if resolved is None:
+        if provider_id:
+            click.echo(
+                f"  opencode config: provider '{provider_id}' has no options.baseURL; "
+                "skipping config rewrite."
+            )
+        else:
+            click.echo(
+                "  opencode config: could not unambiguously pick a provider with a "
+                "custom baseURL; pass --provider-id to choose one. Skipping config rewrite."
+            )
+        return None, None
+
+    pid, original_base_url = resolved
+    proxy_base = f"http://127.0.0.1:{port}/v1"
+    if original_base_url.rstrip("/") == proxy_base.rstrip("/"):
+        # Already pointed at the proxy (re-run without unwrap). Recover the
+        # real upstream from the backup if one was taken.
+        backup_config = _load_opencode_config(backup_file)
+        backup_resolved = (
+            _opencode_provider_with_base_url(backup_config, pid) if backup_config else None
+        )
+        recovered = backup_resolved[1] if backup_resolved else None
+        return pid, recovered
+
+    try:
+        # Snapshot the pre-wrap config exactly once, before mutating.
+        if not backup_file.exists():
+            backup_file.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(config_file, backup_file)
+        config["provider"][pid]["options"]["baseURL"] = proxy_base
+        config_file.write_text(json.dumps(config, indent=2) + "\n")
+        click.echo(
+            f"  opencode config: redirected provider '{pid}' baseURL → {proxy_base} "
+            f"(in {config_file})"
+        )
+    except Exception as e:  # pragma: no cover - defensive
+        click.echo(f"  Warning: could not update opencode config: {e}")
+        return pid, original_base_url
+
+    return pid, original_base_url
+
+
+def _restore_opencode_proxy_config() -> tuple[str, Path]:
+    """Undo ``_inject_opencode_proxy_config`` from the global opencode config.
+
+    Returns ``(status, config_file)`` where status is ``"restored"`` (backup
+    existed and was restored, backup removed) or ``"noop"`` (nothing to undo).
+    """
+    config_file, backup_file = _opencode_config_paths()
+    if backup_file.exists():
+        shutil.copy2(backup_file, config_file)
+        backup_file.unlink()
+        return "restored", config_file
+    return "noop", config_file
+
+
+def _opencode_upstream_url(base_url: str | None, api_version: str | None) -> str | None:
+    """Build the proxy's upstream URL from a base URL and optional api-version.
+
+    Appends ``api-version=<ver>`` as a query param only when an api-version is
+    supplied and not already present, preserving any existing query string.
+    Returns ``None`` when no base URL is available (proxy keeps its default).
+    """
+    if not base_url or not base_url.strip():
+        return None
+    url = base_url.strip()
+    if api_version and "api-version=" not in url:
+        sep = "&" if "?" in url else "?"
+        url = f"{url}{sep}api-version={api_version}"
+    return url
+
+
 def _emit_wrap_interrupted(agent: str, marker_path: Path | None) -> None:
     """Log a clear interruption message after a partial wrap setup.
 
@@ -4363,6 +4613,38 @@ def openhands(
 )
 @click.option("--anyllm-provider", default=None, help="Provider for any-llm backend")
 @click.option("--region", default=None, help="Cloud region for Bedrock/Vertex")
+@click.option(
+    "--no-config",
+    is_flag=True,
+    help=(
+        "Skip rewriting opencode's global config baseURL. Use only if opencode "
+        "honours OPENAI_BASE_URL (it ignores it when a provider pins options.baseURL)."
+    ),
+)
+@click.option(
+    "--provider-id",
+    default=None,
+    help=(
+        "opencode provider id whose options.baseURL is redirected to the proxy. "
+        "Defaults to the provider in your top-level `model`, or the sole provider "
+        "with a custom baseURL."
+    ),
+)
+@click.option(
+    "--azure-base-url",
+    "--upstream-base-url",
+    "azure_base_url",
+    default=None,
+    help=(
+        "Upstream base URL the proxy forwards to (e.g. your Azure GCC High endpoint). "
+        "If omitted, it is auto-detected from the redirected provider's existing baseURL."
+    ),
+)
+@click.option(
+    "--api-version",
+    default=None,
+    help="Azure api-version to append to the upstream URL when not already present.",
+)
 @click.option("--verbose", "-v", is_flag=True, help="Verbose output")
 @click.option("--prepare-only", is_flag=True, hidden=True)
 @click.argument("opencode_args", nargs=-1, type=click.UNPROCESSED)
@@ -4376,6 +4658,10 @@ def opencode(
     backend: str | None,
     anyllm_provider: str | None,
     region: str | None,
+    no_config: bool,
+    provider_id: str | None,
+    azure_base_url: str | None,
+    api_version: str | None,
     verbose: bool,
     prepare_only: bool,
     opencode_args: tuple,
@@ -4383,29 +4669,32 @@ def opencode(
     """Launch opencode (sst) through Headroom proxy.
 
     \b
-    Sets OPENAI_BASE_URL and ANTHROPIC_BASE_URL to route opencode's API
-    calls through Headroom. Sets up the selected CLI context tool by
-    injecting RTK guidance into AGENTS.md at the project root (opencode
-    reads this file as extra system context).
+    Routes opencode's API calls through Headroom. Because opencode ignores
+    OPENAI_BASE_URL when a provider pins its own ``options.baseURL`` (the
+    common case for Azure GCC High and other custom endpoints), this command
+    rewrites that provider's ``baseURL`` in opencode's global config
+    (``~/.config/opencode/opencode.json``) to point at the local proxy, and
+    points the proxy's upstream at the provider's original base URL so traffic
+    still reaches your backend. The original config is backed up; restore it
+    with ``headroom unwrap opencode``. OPENAI_BASE_URL / ANTHROPIC_BASE_URL are
+    also exported as a fallback for providers that honour them.
+
+    \b
+    The RTK context tool is set up by injecting guidance into AGENTS.md at the
+    project root (opencode reads this file as extra system context).
 
     \b
     This wraps the sst/opencode terminal agent — distinct from the
     ``openclaw`` plugin handled by ``headroom wrap openclaw``.
 
     \b
-    Uninstall: there is no ``headroom unwrap opencode`` subcommand. To
-    remove the injected guidance, hand-edit ``AGENTS.md`` at the project
-    root and delete everything between ``<!-- headroom:rtk-instructions -->``
-    and ``<!-- /headroom:rtk-instructions -->`` (inclusive). If ``lean-ctx``
-    mode is selected, the lean-ctx agent name ``opencode`` may not be
-    recognized by the local lean-ctx binary; a warning is printed in that
-    case and setup is skipped silently.
-
-    \b
     Examples:
-        headroom wrap opencode                    # Start proxy + context tool + opencode
-        headroom wrap opencode -- run "fix bug"   # Pass args to opencode
-        headroom wrap opencode --no-context-tool  # Skip CLI context-tool setup
+        headroom wrap opencode                       # Auto-detect upstream from config
+        headroom wrap opencode --provider-id azure   # Redirect a specific provider
+        headroom wrap opencode --azure-base-url https://<res>.openai.azure.us/openai \\
+            --api-version 2024-10-21                 # Pin the proxy upstream explicitly
+        headroom wrap opencode --no-config           # Don't touch opencode's config
+        headroom wrap opencode --no-context-tool     # Skip CLI context-tool setup
     """
     # opencode reads AGENTS.md from the project root as extra context.
     # Pre-compute the marker path so the KeyboardInterrupt handler can report
@@ -4423,6 +4712,13 @@ def opencode(
             verbose=verbose,
         )
 
+    # Redirect opencode's pinned provider baseURL to the local proxy and recover
+    # the original upstream so the proxy can forward to it. An explicit
+    # --azure-base-url always wins over the auto-detected value.
+    detected_upstream: str | None = None
+    if not no_config:
+        _resolved_pid, detected_upstream = _inject_opencode_proxy_config(port, provider_id)
+
     if prepare_only:
         return
 
@@ -4431,6 +4727,8 @@ def opencode(
         click.echo("Error: 'opencode' not found in PATH.")
         click.echo("Install opencode: https://opencode.ai/")
         raise SystemExit(1)
+
+    upstream_base_url = _opencode_upstream_url(azure_base_url or detected_upstream, api_version)
 
     # opencode accepts OpenAI- and Anthropic-compatible providers; route both.
     env = os.environ.copy()
@@ -4443,6 +4741,8 @@ def opencode(
         f"OPENAI_BASE_URL={openai_base}",
         f"ANTHROPIC_BASE_URL={anthropic_base}",
     ]
+    if upstream_base_url:
+        env_vars_display.append(f"proxy upstream → {upstream_base_url}")
 
     _launch_tool(
         binary=opencode_bin,
@@ -4459,6 +4759,7 @@ def opencode(
         backend=backend,
         anyllm_provider=anyllm_provider,
         region=region,
+        openai_api_url=upstream_base_url,
     )
 
 
@@ -4849,6 +5150,38 @@ def unwrap_codex(port: int, no_stop_proxy: bool) -> None:
 
     click.echo()
     click.echo("✓ Codex is no longer routed through the Headroom proxy.")
+    if not no_stop_proxy and status != "noop":
+        _echo_unwrap_proxy_stop_status(_stop_local_proxy_for_unwrap(port), port)
+    click.echo()
+
+
+@unwrap.command("opencode")
+@click.option("--port", "-p", default=8787, type=int, help="Proxy port (default: 8787)")
+@click.option("--no-stop-proxy", is_flag=True, help="Do not stop the local Headroom proxy")
+def unwrap_opencode(port: int, no_stop_proxy: bool) -> None:
+    """Undo ``headroom wrap opencode`` edits to opencode's global config.
+
+    If a pre-wrap backup (``opencode.json.headroom-backup``) exists, the
+    original config is restored byte-for-byte and the backup is removed.
+    Otherwise this is a safe no-op. The RTK guidance injected into the
+    project ``AGENTS.md`` is left in place — remove it by hand-editing the
+    block between ``<!-- headroom:rtk-instructions -->`` and
+    ``<!-- /headroom:rtk-instructions -->`` (inclusive) if desired.
+    """
+    _print_wrap_banner("UNWRAP: OPENCODE")
+
+    try:
+        status, config_file = _restore_opencode_proxy_config()
+    except Exception as e:  # pragma: no cover - filesystem-level errors
+        raise click.ClickException(f"could not unwrap opencode config: {e}") from e
+
+    if status == "restored":
+        click.echo(f"  Restored prior {config_file} from pre-wrap backup.")
+    else:
+        click.echo(f"  Nothing to undo: no pre-wrap backup found next to {config_file}.")
+
+    click.echo()
+    click.echo("✓ opencode is no longer routed through the Headroom proxy.")
     if not no_stop_proxy and status != "noop":
         _echo_unwrap_proxy_stop_status(_stop_local_proxy_for_unwrap(port), port)
     click.echo()

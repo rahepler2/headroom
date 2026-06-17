@@ -35,6 +35,7 @@ This page is the authoritative reference for the **Python Headroom CLI** exposed
 | `headroom wrap aider` | Start proxy and launch Aider | **host-bridged** |
 | `headroom wrap cursor` | Start proxy and print Cursor config guidance | **host-bridged** |
 | `headroom wrap opencode` | Start proxy and launch opencode (sst) | **host-bridged** |
+| `headroom unwrap opencode` | Restore opencode's pre-wrap config | **host-bridged** |
 | `headroom wrap openclaw` | Install and configure the OpenClaw plugin | **host-bridged** |
 | `headroom unwrap openclaw` | Disable the Headroom OpenClaw plugin | **host-bridged** |
 
@@ -808,13 +809,18 @@ This command prints Cursor configuration instructions and waits while the proxy 
 ```bash
 headroom wrap opencode
 headroom wrap opencode -- run "fix the bug"
-headroom wrap opencode --port 9999
+headroom wrap opencode --provider-id azure
+headroom wrap opencode --azure-base-url https://<resource>.openai.azure.us/openai --api-version 2024-10-21
 ```
 
 | Option / arg | Default | Meaning |
 |---|---|---|
 | `--port`, `-p` | `8787` | Proxy port |
 | `--no-rtk` | off | Skip `rtk` installation and `AGENTS.md` injection |
+| `--no-config` | off | Don't rewrite opencode's global config baseURL |
+| `--provider-id` | auto | opencode provider whose `options.baseURL` is redirected to the proxy |
+| `--azure-base-url` / `--upstream-base-url` | auto | Upstream the proxy forwards to (auto-detected from the provider's existing `baseURL` if omitted) |
+| `--api-version` | unset | Azure `api-version` appended to the upstream URL when absent |
 | `--no-proxy` | off | Reuse an existing proxy |
 | `--learn` | off | Enable live traffic learning |
 | `--memory` | off | Enable persistent cross-session memory |
@@ -824,7 +830,25 @@ headroom wrap opencode --port 9999
 | `--verbose`, `-v` | off | Verbose output |
 | `opencode_args...` | passthrough | Additional opencode arguments |
 
-Wraps the [sst/opencode](https://opencode.ai/) terminal agent (distinct from the `openclaw` plugin). Sets `OPENAI_BASE_URL` and `ANTHROPIC_BASE_URL` so opencode routes through Headroom, and injects RTK guidance into `AGENTS.md` at the project root. Requires the `opencode` binary on the host.
+Wraps the [sst/opencode](https://opencode.ai/) terminal agent (distinct from the `openclaw` plugin). Requires the `opencode` binary on the host.
+
+opencode ignores `OPENAI_BASE_URL` when a provider pins its own `options.baseURL` (the common case for Azure GCC High and other custom endpoints). So this command rewrites that provider's `baseURL` in opencode's **global** config (`~/.config/opencode/opencode.json`, honouring `$XDG_CONFIG_HOME`) to the local proxy, and points the proxy's upstream (`OPENAI_TARGET_API_URL`) at the provider's original base URL so traffic still reaches your backend. The provider is chosen from `--provider-id`, else the provider in your top-level `model`, else the sole provider declaring a `baseURL`. The original config is backed up to `opencode.json.headroom-backup`; restore it with `headroom unwrap opencode`. `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` are also exported as a fallback, and RTK guidance is injected into project `AGENTS.md`.
+
+For Azure, point the upstream at your endpoint with `--azure-base-url` (or let it auto-detect from the existing config) and supply `--api-version` if your endpoint requires it as a query parameter.
+
+### `headroom unwrap opencode`
+
+```bash
+headroom unwrap opencode
+headroom unwrap opencode --no-stop-proxy
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--port`, `-p` | `8787` | Proxy port to stop |
+| `--no-stop-proxy` | off | Leave the local Headroom proxy running |
+
+Restores opencode's global config from the pre-wrap backup (`opencode.json.headroom-backup`) and stops the local proxy. The RTK block injected into project `AGENTS.md` is left in place; remove it by hand if desired.
 
 ### `headroom wrap openclaw`
 
@@ -895,6 +919,7 @@ Legend:
 | `headroom wrap aider` | native | host-bridged | partial |
 | `headroom wrap cursor` | native | host-bridged | partial |
 | `headroom wrap opencode` | native | host-bridged | partial |
+| `headroom unwrap opencode` | native | host-bridged | partial |
 | `headroom wrap openclaw` | native | host-bridged | partial |
 | `headroom unwrap openclaw` | native | host-bridged | partial |
 
