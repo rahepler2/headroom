@@ -2749,6 +2749,7 @@ def wrap() -> None:
         headroom wrap continue            # Continue (VS Code/JetBrains; injects systemMessage)
         headroom wrap goose               # Goose (Block) CLI
         headroom wrap openhands           # OpenHands CLI
+        headroom wrap opencode            # opencode (sst) terminal agent
         headroom wrap openclaw            # OpenClaw plugin bootstrap
 
     \b
@@ -2760,9 +2761,9 @@ def wrap() -> None:
           ANTHROPIC_BASE_URL / OPENAI_BASE_URL yourself.
 
     \b
-    Note: `headroom wrap opencode` does NOT exist. For opencode, run
-    `headroom proxy` and point opencode at it via OPENAI_BASE_URL.
-    `openclaw` is a separate tool — different from opencode.
+    Note: `opencode` (sst/opencode) and `openclaw` are separate tools.
+    `headroom wrap opencode` launches the opencode terminal agent;
+    `headroom wrap openclaw` bootstraps the OpenClaw plugin.
     """
 
 
@@ -4328,6 +4329,132 @@ def openhands(
         learn=learn,
         memory=memory,
         agent_type="openhands",
+        code_graph=code_graph,
+        backend=backend,
+        anyllm_provider=anyllm_provider,
+        region=region,
+    )
+
+
+# =============================================================================
+# opencode (sst)
+# =============================================================================
+
+
+@wrap.command(context_settings={"ignore_unknown_options": True})
+@click.option("--port", "-p", default=8787, type=int, help="Proxy port (default: 8787)")
+@click.option(
+    "--no-context-tool",
+    "--no-rtk",
+    "no_rtk",
+    is_flag=True,
+    help="Skip CLI context-tool setup",
+)
+@click.option(
+    "--code-graph",
+    is_flag=True,
+    help="Enable code graph indexing via codebase-memory-mcp (optional)",
+)
+@click.option("--no-proxy", is_flag=True, help="Skip proxy startup (use existing proxy)")
+@click.option("--learn", is_flag=True, help="Enable live traffic learning")
+@click.option("--memory", is_flag=True, help="Enable persistent cross-session memory")
+@click.option(
+    "--backend", default=None, help="API backend: 'anthropic', 'anyllm', 'litellm-vertex', etc."
+)
+@click.option("--anyllm-provider", default=None, help="Provider for any-llm backend")
+@click.option("--region", default=None, help="Cloud region for Bedrock/Vertex")
+@click.option("--verbose", "-v", is_flag=True, help="Verbose output")
+@click.option("--prepare-only", is_flag=True, hidden=True)
+@click.argument("opencode_args", nargs=-1, type=click.UNPROCESSED)
+def opencode(
+    port: int,
+    no_rtk: bool,
+    code_graph: bool,
+    no_proxy: bool,
+    learn: bool,
+    memory: bool,
+    backend: str | None,
+    anyllm_provider: str | None,
+    region: str | None,
+    verbose: bool,
+    prepare_only: bool,
+    opencode_args: tuple,
+) -> None:
+    """Launch opencode (sst) through Headroom proxy.
+
+    \b
+    Sets OPENAI_BASE_URL and ANTHROPIC_BASE_URL to route opencode's API
+    calls through Headroom. Sets up the selected CLI context tool by
+    injecting RTK guidance into AGENTS.md at the project root (opencode
+    reads this file as extra system context).
+
+    \b
+    This wraps the sst/opencode terminal agent — distinct from the
+    ``openclaw`` plugin handled by ``headroom wrap openclaw``.
+
+    \b
+    Uninstall: there is no ``headroom unwrap opencode`` subcommand. To
+    remove the injected guidance, hand-edit ``AGENTS.md`` at the project
+    root and delete everything between ``<!-- headroom:rtk-instructions -->``
+    and ``<!-- /headroom:rtk-instructions -->`` (inclusive). If ``lean-ctx``
+    mode is selected, the lean-ctx agent name ``opencode`` may not be
+    recognized by the local lean-ctx binary; a warning is printed in that
+    case and setup is skipped silently.
+
+    \b
+    Examples:
+        headroom wrap opencode                    # Start proxy + context tool + opencode
+        headroom wrap opencode -- run "fix bug"   # Pass args to opencode
+        headroom wrap opencode --no-context-tool  # Skip CLI context-tool setup
+    """
+    # opencode reads AGENTS.md from the project root as extra context.
+    # Pre-compute the marker path so the KeyboardInterrupt handler can report
+    # its location even if the interrupt fires before _inject_rtk_instructions
+    # returns (e.g., during the inner _ensure_rtk_binary download).
+    agents_md: Path | None = Path.cwd() / "AGENTS.md" if not no_rtk else None
+    if not no_rtk:
+        _setup_context_tool_for_agent(
+            agent="opencode",
+            agent_display="opencode",
+            marker_path=agents_md,
+            on_rtk_ready=lambda _rtk: _inject_rtk_instructions(
+                cast(Path, agents_md), verbose=verbose
+            ),
+            verbose=verbose,
+        )
+
+    if prepare_only:
+        return
+
+    opencode_bin = shutil.which("opencode")
+    if not opencode_bin:
+        click.echo("Error: 'opencode' not found in PATH.")
+        click.echo("Install opencode: https://opencode.ai/")
+        raise SystemExit(1)
+
+    # opencode accepts OpenAI- and Anthropic-compatible providers; route both.
+    env = os.environ.copy()
+    openai_base = f"http://127.0.0.1:{port}/v1"
+    anthropic_base = _claude_proxy_base_url(port)
+    env["OPENAI_BASE_URL"] = openai_base
+    env["OPENAI_API_BASE"] = openai_base
+    env["ANTHROPIC_BASE_URL"] = anthropic_base
+    env_vars_display = [
+        f"OPENAI_BASE_URL={openai_base}",
+        f"ANTHROPIC_BASE_URL={anthropic_base}",
+    ]
+
+    _launch_tool(
+        binary=opencode_bin,
+        args=opencode_args,
+        env=env,
+        port=port,
+        no_proxy=no_proxy,
+        tool_label="OPENCODE",
+        env_vars_display=env_vars_display,
+        learn=learn,
+        memory=memory,
+        agent_type="opencode",
         code_graph=code_graph,
         backend=backend,
         anyllm_provider=anyllm_provider,

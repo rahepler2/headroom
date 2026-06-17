@@ -34,6 +34,7 @@ This page is the authoritative reference for the **Python Headroom CLI** exposed
 | `headroom wrap codex` | Start proxy and launch Codex CLI | **host-bridged** |
 | `headroom wrap aider` | Start proxy and launch Aider | **host-bridged** |
 | `headroom wrap cursor` | Start proxy and print Cursor config guidance | **host-bridged** |
+| `headroom wrap opencode` | Start proxy and launch opencode (sst) | **host-bridged** |
 | `headroom wrap openclaw` | Install and configure the OpenClaw plugin | **host-bridged** |
 | `headroom unwrap openclaw` | Disable the Headroom OpenClaw plugin | **host-bridged** |
 
@@ -802,6 +803,29 @@ headroom wrap cursor --no-rtk
 
 This command prints Cursor configuration instructions and waits while the proxy stays up. It does **not** launch Cursor directly.
 
+### `headroom wrap opencode`
+
+```bash
+headroom wrap opencode
+headroom wrap opencode -- run "fix the bug"
+headroom wrap opencode --port 9999
+```
+
+| Option / arg | Default | Meaning |
+|---|---|---|
+| `--port`, `-p` | `8787` | Proxy port |
+| `--no-rtk` | off | Skip `rtk` installation and `AGENTS.md` injection |
+| `--no-proxy` | off | Reuse an existing proxy |
+| `--learn` | off | Enable live traffic learning |
+| `--memory` | off | Enable persistent cross-session memory |
+| `--backend` | unset | Proxy backend override |
+| `--anyllm-provider` | unset | `anyllm` provider override |
+| `--region` | unset | Cloud region override |
+| `--verbose`, `-v` | off | Verbose output |
+| `opencode_args...` | passthrough | Additional opencode arguments |
+
+Wraps the [sst/opencode](https://opencode.ai/) terminal agent (distinct from the `openclaw` plugin). Sets `OPENAI_BASE_URL` and `ANTHROPIC_BASE_URL` so opencode routes through Headroom, and injects RTK guidance into `AGENTS.md` at the project root. Requires the `opencode` binary on the host.
+
 ### `headroom wrap openclaw`
 
 ```bash
@@ -870,6 +894,7 @@ Legend:
 | `headroom wrap codex` | native | host-bridged | partial |
 | `headroom wrap aider` | native | host-bridged | partial |
 | `headroom wrap cursor` | native | host-bridged | partial |
+| `headroom wrap opencode` | native | host-bridged | partial |
 | `headroom wrap openclaw` | native | host-bridged | partial |
 | `headroom unwrap openclaw` | native | host-bridged | partial |
 
